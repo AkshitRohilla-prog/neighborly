@@ -73,10 +73,12 @@ service cloud.firestore {
     match /profiles/{id} {
       allow read, delete: if signedIn() && id == me();
       allow create, update: if signedIn() && id == me()
-        && request.resource.data.keys().hasOnly(['allergies'])
+        && request.resource.data.keys().hasOnly(['allergies', 'otherAllergies'])
         && request.resource.data.allergies is list
         && request.resource.data.allergies.size() <= 4
-        && request.resource.data.allergies.hasOnly(['Nuts', 'Dairy', 'Gluten', 'Egg']);
+        && request.resource.data.allergies.hasOnly(['Nuts', 'Dairy', 'Gluten', 'Egg'])
+        && (!('otherAllergies' in request.resource.data) || (request.resource.data.otherAllergies is list
+              && request.resource.data.otherAllergies.size() <= 5));
     }
 
     // ---------- codes: look up ONE code (cannot be listed). The admin creates and removes them. ----------
@@ -136,18 +138,22 @@ service cloud.firestore {
     }
     function validPost(d) {
       return d.keys().hasOnly(['buildingId', 'ownerId', 'by', 'name', 'category', 'total', 'left', 'unit', 'ingredients',
-                               'cookedAt', 'until', 'spot', 'note', 'photo', 'tags', 'gone', 'createdAt'])
+                               'cookedAt', 'until', 'spot', 'note', 'photo', 'tags', 'gone', 'createdAt',
+                               'otherAllergens', 'categoryOther', 'dietOther'])
         && d.keys().hasAll(['buildingId', 'ownerId', 'by', 'name', 'category', 'total', 'left', 'unit', 'ingredients',
                             'cookedAt', 'until', 'spot', 'tags', 'gone', 'createdAt'])
         && d.name is string && d.name.size() >= 1 && d.name.size() <= 60
         && d.by is string && d.by.size() <= 30
-        && d.category in ['Meal', 'Fruit & veg', 'Baked', 'Other']
+        && d.category in ['Meal', 'Fruit & veg', 'Baked', 'Drinks', 'Snacks & sweets', 'Packaged', 'Raw ingredients', 'Other']
         && d.total is int && d.total >= 1 && d.total <= 99
         && d.left is int && d.left >= 0 && d.left <= d.total
         && d.unit is string && d.unit.size() <= 12
         && d.ingredients is string && d.ingredients.size() >= 3 && d.ingredients.size() <= 200
         && d.spot is string && d.spot.size() >= 1 && d.spot.size() <= 60
-        && (!('note' in d) || (d.note is string && d.note.size() <= 200))
+        && (!('note' in d) || (d.note is string && d.note.size() <= 300))
+        && (!('otherAllergens' in d) || (d.otherAllergens is list && d.otherAllergens.size() <= 5))
+        && (!('categoryOther' in d) || (d.categoryOther is string && d.categoryOther.size() <= 30))
+        && (!('dietOther' in d) || (d.dietOther is string && d.dietOther.size() <= 30))
         && (!('photo' in d) || d.photo == null || (d.photo is string && d.photo.size() <= 600000))
         && d.tags is list && d.tags.size() <= 8
         && d.gone is bool
@@ -160,7 +166,9 @@ service cloud.firestore {
       allow get, list: if verified() && resource.data.ownerId == me();
 
       allow create: if inBuilding(request.resource.data.buildingId)
-        && request.resource.data.keys().hasOnly(['postId', 'buildingId', 'ownerId', 'userId', 'portions', 'at', 'status'])
+        && request.resource.data.keys().hasOnly(['postId', 'buildingId', 'ownerId', 'userId', 'portions', 'at', 'status',
+                                                   'userName', 'ownerName', 'postName', 'category', 'categoryOther', 'unit', 'spot', 'until', 'buildingName'])
+        && request.resource.data.keys().hasAll(['postId', 'buildingId', 'ownerId', 'userId', 'portions', 'at', 'status'])
         && request.resource.data.userId == me()
         && request.resource.data.ownerId != me()
         && request.resource.data.status == 'ready'
@@ -169,11 +177,52 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.ownerId == request.resource.data.ownerId
         && get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.buildingId == request.resource.data.buildingId;
 
-      allow update: if verified() && resource.data.userId == me()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
-        && request.resource.data.status in ['picked', 'returned'];
+      // the taker changes the status; either person can mark a new chat message; a leaving person's name becomes "Deleted user"
+      allow update: if verified() && (
+        (resource.data.userId == me()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+          && request.resource.data.status in ['picked', 'returned'])
+        ||
+        ((resource.data.userId == me() || resource.data.ownerId == me())
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastMsgAt', 'lastMsgBy'])
+          && request.resource.data.lastMsgBy == me() && request.resource.data.lastMsgAt is number)
+        ||
+        (resource.data.userId == me()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userName'])
+          && request.resource.data.userName == 'Deleted user')
+        ||
+        (resource.data.ownerId == me()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ownerName'])
+          && request.resource.data.ownerName == 'Deleted user')
+      );
 
       allow delete: if verified() && (resource.data.userId == me() || resource.data.ownerId == me());
+    }
+
+    // ---------- messages: only the two people of that claim ----------
+    function claimOf(id) { return get(/databases/$(database)/documents/claims/$(id)).data; }
+    match /messages/{mid} {
+      allow get, list: if verified() && resource.data.userId == me();
+      allow get, list: if verified() && (claimOf(resource.data.claimId).userId == me() || claimOf(resource.data.claimId).ownerId == me());
+      allow create: if verified()
+        && request.resource.data.keys().hasOnly(['claimId', 'userId', 'name', 'text', 'at'])
+        && request.resource.data.userId == me()
+        && request.resource.data.text is string && request.resource.data.text.size() >= 1 && request.resource.data.text.size() <= 500
+        && request.resource.data.name is string && request.resource.data.name.size() <= 30
+        && request.resource.data.at is number
+        && (claimOf(request.resource.data.claimId).userId == me() || claimOf(request.resource.data.claimId).ownerId == me());
+      allow delete: if verified() && resource.data.userId == me();
+    }
+
+    // ---------- history: what I shared, only me ----------
+    match /history/{hid} {
+      allow read, delete: if verified() && resource.data.userId == me();
+      allow create: if verified() && request.resource.data.userId == me()
+        && request.resource.data.keys().hasOnly(['userId', 'name', 'category', 'categoryOther', 'unit', 'total', 'createdAt', 'until', 'buildingName'])
+        && request.resource.data.name is string && request.resource.data.name.size() <= 60;
+      allow update: if verified() && resource.data.userId == me() && request.resource.data.userId == me()
+        && request.resource.data.keys().hasOnly(['userId', 'name', 'category', 'categoryOther', 'unit', 'total', 'createdAt', 'until', 'buildingName'])
+        && request.resource.data.name is string && request.resource.data.name.size() <= 60;
     }
 
     // ---------- reports: members can send one, nobody can read them in the app (use the console) ----------

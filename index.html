@@ -270,6 +270,30 @@ main:focus{outline:none}
   .list.three{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
 </style>
+<style>
+/* review round: chat, unread dots, typed allergies, claimers */
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#E0502F;margin-left:6px;vertical-align:middle;flex:0 0 auto}
+#tabbar a{position:relative}
+#tabbar .dot{position:absolute;top:6px;left:calc(50% + 9px);margin:0}
+.addrow{display:flex;gap:8px;align-items:center;margin-top:8px}
+.addrow input{flex:1;min-width:0}
+.addrow .btn{width:auto;flex:0 0 auto}
+.takers{display:flex;flex-wrap:wrap;gap:8px}
+.chipbtn{display:inline-flex;align-items:center;gap:6px;padding:8px 12px;border-radius:999px;background:var(--green-lt);color:var(--green-dk);font-weight:700;font-size:14px;text-decoration:none;min-height:36px}
+.item .takers{padding:0 2px 4px}
+.chat .chathead{display:flex;gap:12px;align-items:center;margin-bottom:12px}
+.chat .back2{width:40px;height:40px;border-radius:50%;background:#fff;display:grid;place-items:center;flex:0 0 auto;color:var(--green-dk);border:1px solid #ECE8DC}
+.chat h1{font-size:22px;margin:0}
+.msgs{display:flex;flex-direction:column;gap:10px;min-height:260px;max-height:55vh;overflow-y:auto;padding:12px;background:#fff;border-radius:16px;border:1px solid #ECE8DC}
+.msg{display:flex;flex-direction:column;align-items:flex-start;max-width:85%}
+.msg.me{align-self:flex-end;align-items:flex-end}
+.msg .bub{padding:9px 13px;border-radius:16px;background:#EFEBDD;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.me .bub{background:var(--green);color:#fff}
+.msg small{color:var(--soft);font-size:12px;margin-top:3px}
+.composer{display:flex;gap:8px;align-items:flex-end;margin-top:10px}
+.composer textarea{flex:1;min-width:0;min-height:44px;max-height:120px;resize:none;border-radius:14px;border:1.5px solid #D9D4C4;padding:10px 12px;font:inherit;background:#fff}
+.composer .btn{width:auto;flex:0 0 auto}
+</style>
 </head>
 <body>
 
@@ -419,7 +443,9 @@ function seed() {
         tags: ['Vegetarian', 'Dairy', 'Gluten', 'Egg'], createdAt: now - 2 * HOUR })
     ],
     claims: [],
-    reports: []
+    reports: [],
+    messages: [],
+    history: []
   };
 }
 
@@ -429,7 +455,7 @@ function loadState() {
   try { state = raw ? JSON.parse(raw) : null; } catch (e) { state = null; }
   const ok = state && ['users', 'buildings', 'posts', 'claims'].every((k) => Array.isArray(state[k]));
   if (!ok) { state = seed(); saveState(true); }
-  if (!Array.isArray(state.reports)) state.reports = [];
+  ['reports', 'messages', 'history'].forEach((k) => { if (!Array.isArray(state[k])) state[k] = []; });
   refreshDemoFood();
 }
 /* Keeps the demo feed alive: when the sample neighbors' food has all expired, bring in fresh sample posts.
@@ -452,14 +478,21 @@ const save = () => saveState(false);
 
 /* removes everything a person owns in their building (used when they leave, are removed or delete the account) */
 function dropUserData(userId) {
-  const mine = state.posts.filter((p) => p.ownerId === userId).map((p) => p.id);
-  state.claims = state.claims.filter((c) => !mine.includes(c.postId));
-  state.posts = state.posts.filter((p) => p.ownerId !== userId);
+  state.posts = state.posts.filter((p) => p.ownerId !== userId);          // the food leaves the building; history and claims stay
   state.claims.filter((c) => c.userId === userId && c.status === 'ready').forEach((c) => {
     const p = state.posts.find((x) => x.id === c.postId);
     if (p) p.left = Math.min(p.total, p.left + c.portions);
+    c.status = 'returned';
   });
-  state.claims = state.claims.filter((c) => c.userId !== userId);
+}
+/* account deletion: messages and history go, claims stay for the other person under "Deleted user" */
+function purgeUserTraces(id) {
+  state.messages = state.messages.filter((m) => m.userId !== id);
+  state.history = state.history.filter((h) => h.userId !== id);
+  state.claims.forEach((c) => { if (c.userId === id) c.userName = GONE_USER; if (c.ownerId === id) c.ownerName = GONE_USER; });
+  const dead = new Set(state.claims.filter((c) => c.userName === GONE_USER && c.ownerName === GONE_USER).map((c) => c.id));
+  state.claims = state.claims.filter((c) => !dead.has(c.id));
+  state.messages = state.messages.filter((m) => !dead.has(m.claimId));
 }
 function detachFromBuilding(u) {
   const bid = u.buildingId; if (!bid) return;
@@ -475,6 +508,15 @@ function detachFromBuilding(u) {
     }
   }
 }
+
+const buildingNameOf = (id) => ((state.buildings.find((b) => b.id === id)) || {}).name || '';
+/* a small private copy of what someone shared: this is their history, it stays after the post is gone */
+const historyOf = (p) => ({ userId: p.ownerId, name: p.name, category: p.category, categoryOther: p.categoryOther || '', unit: p.unit,
+  total: p.total, createdAt: p.createdAt, until: p.until, buildingName: buildingNameOf(p.buildingId) });
+/* what a claim remembers about the food, so it still makes sense after the post is gone */
+const claimSnapshot = (p, user) => ({ userName: String(user.name || '').slice(0, 30), ownerName: String(giverName(p)).slice(0, 30), postName: p.name,
+  category: p.category, categoryOther: p.categoryOther || '', unit: p.unit, spot: p.spot, until: p.until, buildingName: buildingNameOf(p.buildingId) });
+const GONE_USER = 'Deleted user';
 
 const claimedPortions = (postId) => state.claims.filter((c) => c.postId === postId && c.status !== 'returned').reduce((s, c) => s + c.portions, 0);
 
@@ -525,6 +567,7 @@ const DemoAuth = {
   deleteAccount() {
     const u = this.current(); if (!u) return;
     detachFromBuilding(u);
+    purgeUserTraces(u.id);
     state.users = state.users.filter((x) => x.id !== u.id);
     state.session = null; save();
     return { ok: true };
@@ -554,26 +597,47 @@ const DemoDB = {
     const total = data.total;
     const p = { ...data, id: newId(), buildingId: user.buildingId, ownerId: user.id, by: user.name, left: total, gone: false, createdAt: Date.now() };
     state.posts.unshift(p);
-    if (!save()) { state.posts.shift(); return null; }
+    state.history.push({ id: p.id, ...historyOf(p) });
+    if (!save()) { state.posts.shift(); state.history.pop(); return null; }
     return p;
   },
-  updatePost(id, changes) { const p = this.post(id); if (p) { Object.assign(p, changes); save(); } return true; },
-  deletePost(id) {
+  updatePost(id, changes) {
+    const p = this.post(id);
+    if (p) {
+      Object.assign(p, changes);
+      const h = state.history.find((x) => x.id === id);
+      if (h && changes.name !== undefined) Object.assign(h, historyOf(p));
+      save();
+    }
+    return true;
+  },
+  deletePost(id) {                                 // neighbors who claimed it keep their record
     state.posts = state.posts.filter((p) => p.id !== id);
-    state.claims = state.claims.filter((c) => c.postId !== id);
+    state.history = state.history.filter((h) => h.id !== id);
     save(); return true;
   },
 
   claimedPortions,
   claimsFor: (userId) => state.claims.filter((c) => c.userId === userId),
+  claimsOwnedBy: (userId) => state.claims.filter((c) => c.ownerId === userId),
   claim: (id) => state.claims.find((c) => c.id === id) || null,
+  history: (userId) => state.history.filter((h) => h.userId === userId),
+  messages: (claimId) => state.messages.filter((m) => m.claimId === claimId).sort((a, b) => a.at - b.at),
+  async sendMessage(c, text) {
+    const u = Auth.current(); const claim = this.claim(c.id);
+    if (!u || !claim || (claim.userId !== u.id && claim.ownerId !== u.id)) return false;
+    const now = Date.now();
+    state.messages.push({ id: newId(), claimId: claim.id, userId: u.id, name: u.name, text, at: now });
+    claim.lastMsgAt = now; claim.lastMsgBy = u.id; save(); return true;
+  },
+  watchMessages(claimId, onChange) { onChange(); return () => {}; },
   /* Safe claiming: the checks live here, so a second person can never take portions that are gone. */
   makeClaim(postId, user, portions) {
     const p = this.post(postId);
     if (!p || !user || user.buildingId !== p.buildingId || p.ownerId === user.id) return null;
     if (p.gone || p.until <= Date.now() || !(portions >= 1) || p.left < portions) return null;
     p.left -= portions;
-    const c = { id: newId(), postId, userId: user.id, portions, at: Date.now(), status: 'ready' };
+    const c = { id: newId(), postId, buildingId: p.buildingId, ownerId: p.ownerId, userId: user.id, portions, at: Date.now(), status: 'ready', ...claimSnapshot(p, user) };
     state.claims.unshift(c); save();
     return c;
   },
@@ -601,7 +665,9 @@ const DemoDB = {
 
    Firestore layout (see firestore.rules):
      users/{uid}       first name, buildingId, joinCode      (visible to the building)
-     profiles/{uid}    allergies                             (private to the person)
+     profiles/{uid}    allergies + typed allergies           (private to the person)
+     history/{postId}  what I shared, kept after the post is gone (private to the person)
+     messages/{id}     chat messages of a claim              (the two people of that claim)
      buildings/{id}    name, city, spots, code, adminId      (members only)
      codes/{CODE}      buildingId                            (lookup by code, no listing)
      posts/{id}        food posts                            (building members only)
@@ -667,18 +733,18 @@ function authError(e) {
 }
 
 /* ---------- the live copy of the data ---------- */
-const live = { userDoc: null, allergies: [], building: null, members: [], posts: [], claimsMine: [], claimsOwned: [] };
+const live = { userDoc: null, allergies: [], otherAllergies: [], building: null, members: [], posts: [], claimsMine: [], claimsOwned: [], history: [], messages: [] };
 let fbUser = null, booted = false, signingUp = false, deleting = false, profileFixing = false;
 let attachToken = 0, buildingToken = 0, liveBuildingId = null, settled = null, fbError = null, previewData = null;
 const sessUnsubs = [], bldUnsubs = [];
 const unsubAll = (arr) => { arr.splice(0).forEach((f) => { try { f(); } catch (e) { /* already closed */ } }); };
 function resetLive() {
-  Object.assign(live, { userDoc: null, allergies: [], building: null, members: [], posts: [], claimsMine: [], claimsOwned: [] });
+  Object.assign(live, { userDoc: null, allergies: [], otherAllergies: [], building: null, members: [], posts: [], claimsMine: [], claimsOwned: [], history: [], messages: [] });
   liveBuildingId = null;
 }
 
 function initFbState() {
-  state = { session: null, users: [], buildings: [], posts: [], claims: [], reports: [] };
+  state = { session: null, users: [], buildings: [], posts: [], claims: [], reports: [], messages: [], history: [] };
   const s = seed();   // the sample building guests can look at. It exists only in the page, never in the database.
   previewData = {
     users: s.users.filter((u) => u.buildingId === DEMO_BUILDING),
@@ -693,7 +759,7 @@ function composeState() {
   const me = fbUser ? {
     id: fbUser.uid, name: (meDoc && meDoc.name) || fbUser.displayName || '', email: fbUser.email || '',
     verified: !!fbUser.emailVerified, buildingId: (meDoc && meDoc.buildingId) || null,
-    allergies: live.allergies || [], createdAt: (meDoc && meDoc.createdAt) || 0
+    allergies: live.allergies || [], otherAllergies: live.otherAllergies || [], createdAt: (meDoc && meDoc.createdAt) || 0
   } : null;
   state.session = me ? me.id : null;
   state.users = [...previewData.users, ...(me ? [me] : []), ...live.members.filter((m) => !me || m.id !== me.id)];
@@ -701,18 +767,20 @@ function composeState() {
   state.posts = [...previewData.posts, ...live.posts];
   const seen = new Set();
   state.claims = [...live.claimsMine, ...live.claimsOwned].filter((c) => !seen.has(c.id) && seen.add(c.id));
+  state.messages = live.messages;
+  state.history = live.history;
 }
 
 /* a change arrived from the server: redraw what is on screen, but never wipe a form someone is typing in */
 let lastSig = '', renderTimer = null;
-const sigOf = () => { const u = Auth.current(); return u ? [u.id, u.verified, u.buildingId, !!(u.buildingId && DB.building(u.buildingId))].join('|') : ''; };
+const sigOf = () => { const u = Auth.current(); return u ? [u.id, u.verified, u.buildingId, !!(u.buildingId && DB.building(u.buildingId)), anyUnread()].join('|') : ''; };
 function scheduleRender() { if (!booted) return; clearTimeout(renderTimer); renderTimer = setTimeout(onDataChange, 60); }
 function onDataChange() {
   if (!booted) return;
   const [, name = 'home'] = (location.hash || '#/home').split('/');
   const r = routes[name] || routes.home;
   if (guard(r)) { render(); return; }
-  const formRoute = /^(share|edit|login|signup|forgot|newbuilding|join|verify)$/.test(name);
+  const formRoute = /^(share|edit|login|signup|forgot|newbuilding|join|verify|chat)$/.test(name);
   const typing = document.activeElement && document.activeElement.matches('input,textarea,select');
   const changed = sigOf() !== lastSig;
   if (changed && !formRoute && !typing) { render({ keepScroll: true }); return; }
@@ -784,7 +852,9 @@ async function attachSession(user) {
         if (firstRun) { firstRun = false; firstBid = bid; } else attachBuilding(bid);
       }
     }, 'your account', true),
-    listen(sessUnsubs, F.doc(db, 'profiles', user.uid), (s) => { if (my === attachToken) live.allergies = s.exists() ? (s.data().allergies || []) : []; }, 'your profile'),
+    listen(sessUnsubs, F.doc(db, 'profiles', user.uid), (s) => { if (my === attachToken) { live.allergies = s.exists() ? (s.data().allergies || []) : []; live.otherAllergies = s.exists() ? (s.data().otherAllergies || []) : []; } }, 'your profile'),
+    listen(sessUnsubs, F.query(F.collection(db, 'history'), F.where('userId', '==', user.uid), F.limit(300)),
+      (s) => { if (my === attachToken) live.history = s.docs.map((d) => ({ id: d.id, ...d.data() })); }, 'your history'),
     listen(sessUnsubs, F.query(F.collection(db, 'claims'), F.where('userId', '==', user.uid)),
       (s) => { if (my === attachToken) live.claimsMine = s.docs.map((d) => ({ id: d.id, ...d.data() })); }, 'your claims'),
     listen(sessUnsubs, F.query(F.collection(db, 'claims'), F.where('ownerId', '==', user.uid)),
@@ -792,7 +862,7 @@ async function attachSession(user) {
   ]);
   if (my !== attachToken) return;
   await attachBuilding(firstBid);
-  setTimeout(pruneOld, 3000);
+  setTimeout(() => { syncHistory(); pruneOld(); }, 3000);
 }
 
 async function handleAuthChange(user) {
@@ -829,19 +899,20 @@ async function commitOps(ops, last) {
   }
 }
 
-/* Everything a person leaves behind when they leave a building. */
-async function fbLeave(u) {
+/* What changes when a person leaves a building. The food goes down, open claims are given back, the admin role moves on.
+   Their history and chats stay (unless the account itself is being deleted). */
+async function fbLeave(u, forAccount) {
   const { F, db } = await fbLoadDb();
   const bid = u.buildingId; if (!bid) return;
   const b = DB.building(bid);
   const mine = state.posts.filter((p) => p.ownerId === u.id && p.buildingId === bid);
   const mineIds = new Set(mine.map((p) => p.id));
   const ops = [];
-  state.claims.filter((c) => mineIds.has(c.postId)).forEach((c) => ops.push((bt) => bt.delete(F.doc(db, 'claims', c.id))));
+  if (!forAccount) mine.forEach((p) => ops.push((bt) => bt.set(F.doc(db, 'history', p.id), historyOf(p))));
   mine.forEach((p) => ops.push((bt) => bt.delete(F.doc(db, 'posts', p.id))));
-  state.claims.filter((c) => c.userId === u.id && !mineIds.has(c.postId)).forEach((c) => {
-    if (c.status === 'ready' && state.posts.some((p) => p.id === c.postId)) ops.push((bt) => bt.update(F.doc(db, 'posts', c.postId), { left: F.increment(c.portions) }));
-    ops.push((bt) => bt.delete(F.doc(db, 'claims', c.id)));
+  state.claims.filter((c) => c.userId === u.id && c.status === 'ready').forEach((c) => {
+    if (!mineIds.has(c.postId) && state.posts.some((p) => p.id === c.postId)) ops.push((bt) => bt.update(F.doc(db, 'posts', c.postId), { left: F.increment(c.portions) }));
+    ops.push((bt) => bt.update(F.doc(db, 'claims', c.id), { status: 'returned' }));
   });
   const last = [];
   if (b && b.adminId === u.id) {
@@ -857,20 +928,42 @@ async function fbLeave(u) {
   await waitFor(() => !(Auth.current() || {}).buildingId, 5000);
 }
 
-/* tidy up my own old food (3+ days past its end) and claims whose food no longer exists */
+/* Account deletion: my messages and history are deleted; my claims stay for the other person, shown as "Deleted user". */
+async function fbScrubTraces(u) {
+  const { F, db } = await fbLoadDb();
+  const snap = await withTimeout(F.getDocs(F.query(F.collection(db, 'messages'), F.where('userId', '==', u.id))));
+  const ops = snap.docs.map((d) => (bt) => bt.delete(F.doc(db, 'messages', d.id)));
+  state.claims.filter((c) => c.userId === u.id || c.ownerId === u.id).forEach((c) => {
+    const side = c.userId === u.id ? 'userName' : 'ownerName', otherName = c.userId === u.id ? c.ownerName : c.userName;
+    if (otherName === GONE_USER) ops.push((bt) => bt.delete(F.doc(db, 'claims', c.id)));
+    else ops.push((bt) => bt.update(F.doc(db, 'claims', c.id), { [side]: GONE_USER }));
+  });
+  live.history.forEach((h) => ops.push((bt) => bt.delete(F.doc(db, 'history', h.id))));
+  await commitOps(ops, []);
+}
+
+/* my own food that ended 3+ days ago leaves the building's list (my history keeps it) */
 async function pruneOld() {
   try {
     const u = Auth.current(); if (!u || !isMember(u) || deleting) return;
     const { F, db } = await fbLoadDb();
     const old = Date.now() - 3 * 24 * HOUR;
-    const gone = live.posts.filter((p) => p.ownerId === u.id && p.until < old);
-    const goneIds = new Set(gone.map((p) => p.id));
-    const orphans = live.posts.length < 200 ? live.claimsMine.filter((c) => !live.posts.some((p) => p.id === c.postId)) : [];
     const ops = [];
-    gone.forEach((p) => ops.push((bt) => bt.delete(F.doc(db, 'posts', p.id))));
-    live.claimsOwned.filter((c) => goneIds.has(c.postId)).forEach((c) => ops.push((bt) => bt.delete(F.doc(db, 'claims', c.id))));
-    orphans.forEach((c) => ops.push((bt) => bt.delete(F.doc(db, 'claims', c.id))));
+    live.posts.filter((p) => p.ownerId === u.id && p.until < old).forEach((p) => {
+      if (!live.history.some((h) => h.id === p.id)) ops.push((bt) => bt.set(F.doc(db, 'history', p.id), historyOf(p)));
+      ops.push((bt) => bt.delete(F.doc(db, 'posts', p.id)));
+    });
     if (ops.length) await commitOps(ops, []);
+  } catch (e) { /* best effort */ }
+}
+/* posts made before history existed get their history copy */
+async function syncHistory() {
+  try {
+    const u = Auth.current(); if (!u || !isMember(u) || deleting) return;
+    const missing = live.posts.filter((p) => p.ownerId === u.id && !live.history.some((h) => h.id === p.id));
+    if (!missing.length) return;
+    const { F, db } = await fbLoadDb();
+    await commitOps(missing.map((p) => (bt) => bt.set(F.doc(db, 'history', p.id), historyOf(p))), []);
   } catch (e) { /* best effort */ }
 }
 
@@ -890,7 +983,7 @@ const FbAuth = {
       try { await f.A.updateProfile(cred.user, { displayName: name }); } catch (e) { /* the name is also saved below */ }
       await withTimeout(Promise.all([
         f.F.setDoc(f.F.doc(f.db, 'users', cred.user.uid), { name, buildingId: null, joinCode: null, createdAt: Date.now() }),
-        f.F.setDoc(f.F.doc(f.db, 'profiles', cred.user.uid), { allergies: [] })
+        f.F.setDoc(f.F.doc(f.db, 'profiles', cred.user.uid), { allergies: [], otherAllergies: [] })
       ]));
       signingUp = false;
       await settledWait();
@@ -956,11 +1049,13 @@ const FbAuth = {
     try {
       const { F, db } = await fbLoadDb();
       const jobs = [];
+      const al = 'allergies' in changes ? changes.allergies : live.allergies;
+      const ot = 'otherAllergies' in changes ? changes.otherAllergies : (live.otherAllergies || []);
       if ('name' in changes) jobs.push(F.updateDoc(F.doc(db, 'users', u.id), { name: String(changes.name).slice(0, 30) }));
-      if ('allergies' in changes) jobs.push(F.setDoc(F.doc(db, 'profiles', u.id), { allergies: changes.allergies }));
+      if ('allergies' in changes || 'otherAllergies' in changes) jobs.push(F.setDoc(F.doc(db, 'profiles', u.id), { allergies: al, otherAllergies: ot }));
       await withTimeout(Promise.all(jobs));
       if ('name' in changes && live.userDoc) live.userDoc.name = String(changes.name).slice(0, 30);
-      if ('allergies' in changes) live.allergies = changes.allergies;
+      live.allergies = al; live.otherAllergies = ot;
       composeState();
       return true;
     } catch (e) { toast(fbMessage(e)); return false; }
@@ -1017,7 +1112,8 @@ const FbAuth = {
         if (Date.now() - last > 4 * MIN) return { error: 'reauth' };      // Firebase wants a recent login for this
       }
       deleting = true;
-      await fbLeave(u);
+      await fbLeave(u, true);
+      await fbScrubTraces(u);
       attachToken++; unsubAll(sessUnsubs); unsubAll(bldUnsubs);
       const bt = f.F.writeBatch(f.db);
       bt.delete(f.F.doc(f.db, 'profiles', u.id)); bt.delete(f.F.doc(f.db, 'users', u.id));
@@ -1040,7 +1136,7 @@ const FbAuth = {
 /* ---------- Database ---------- */
 const FbDB = {
   user: DemoDB.user, building: DemoDB.building, members: DemoDB.members, posts: DemoDB.posts, post: DemoDB.post,
-  claimedPortions, claimsFor: DemoDB.claimsFor, claim: DemoDB.claim,
+  claimedPortions, claimsFor: DemoDB.claimsFor, claim: DemoDB.claim, claimsOwnedBy: DemoDB.claimsOwnedBy, history: DemoDB.history, messages: DemoDB.messages,
 
   async regenerateCode(bid) {
     const b = this.building(bid), u = Auth.current(); if (!b || !u) return null;
@@ -1084,17 +1180,24 @@ const FbDB = {
       const { F, db } = await fbLoadDb();
       const ref = F.doc(F.collection(db, 'posts'));
       const p = { ...data, buildingId: user.buildingId, ownerId: user.id, by: user.name, left: data.total, gone: false, createdAt: Date.now() };
-      await withTimeout(F.setDoc(ref, p));
       const post = { ...p, id: ref.id };
-      upsert(live.posts, post); composeState();
+      const bt = F.writeBatch(db);
+      bt.set(ref, p);
+      bt.set(F.doc(db, 'history', ref.id), historyOf(post));
+      await withTimeout(bt.commit());
+      upsert(live.posts, post); upsert(live.history, { id: ref.id, ...historyOf(post) }); composeState();
       return post;
     } catch (e) { toast(fbMessage(e)); return null; }
   },
   async updatePost(id, changes) {
     try {
       const { F, db } = await fbLoadDb();
-      await withTimeout(F.updateDoc(F.doc(db, 'posts', id), changes));
-      const p = live.posts.find((x) => x.id === id); if (p) Object.assign(p, changes);
+      const p = live.posts.find((x) => x.id === id);
+      const bt = F.writeBatch(db);
+      bt.update(F.doc(db, 'posts', id), changes);
+      if (p && changes.name !== undefined) bt.set(F.doc(db, 'history', id), historyOf({ ...p, ...changes }));
+      await withTimeout(bt.commit());
+      if (p) Object.assign(p, changes);
       composeState();
       return true;
     } catch (e) { toast(fbMessage(e)); return false; }
@@ -1102,11 +1205,9 @@ const FbDB = {
   async deletePost(id) {
     try {
       const { F, db } = await fbLoadDb();
-      const ops = [(bt) => bt.delete(F.doc(db, 'posts', id))];
-      state.claims.filter((c) => c.postId === id).forEach((c) => ops.push((bt) => bt.delete(F.doc(db, 'claims', c.id))));
-      await commitOps([], ops);
+      await commitOps([], [(bt) => bt.delete(F.doc(db, 'posts', id)), (bt) => bt.delete(F.doc(db, 'history', id))]);   // neighbors who claimed it keep their record
       live.posts = live.posts.filter((p) => p.id !== id);
-      live.claimsOwned = live.claimsOwned.filter((c) => c.postId !== id);
+      live.history = live.history.filter((h) => h.id !== id);
       composeState();
       return true;
     } catch (e) { toast(fbMessage(e)); return false; }
@@ -1124,7 +1225,7 @@ const FbDB = {
         if (!s.exists()) return null;
         const p = s.data();
         if (p.gone || p.until <= Date.now() || !(portions >= 1) || p.left < portions) return null;
-        const c = { postId, buildingId: p.buildingId, ownerId: p.ownerId, userId: user.id, portions, at: Date.now(), status: 'ready' };
+        const c = { postId, buildingId: p.buildingId, ownerId: p.ownerId, userId: user.id, portions, at: Date.now(), status: 'ready', ...claimSnapshot({ ...p, id: postId }, user) };
         tx.update(pref, { left: p.left - portions });
         tx.set(cref, c);
         return { ...c, id: cref.id, left: p.left - portions };
@@ -1164,6 +1265,32 @@ const FbDB = {
       await withTimeout(F.setDoc(F.doc(F.collection(db, 'reports')), { postId, buildingId: p ? p.buildingId : null, userId, reason, text: String(text || '').slice(0, 200), at: Date.now() }));
       return true;
     } catch (e) { toast(fbMessage(e)); return false; }
+  },
+  async sendMessage(c, text) {
+    const u = Auth.current(); if (!u) return false;
+    try {
+      const { F, db } = await fbLoadDb();
+      const mref = F.doc(F.collection(db, 'messages')), now = Date.now();
+      const bt = F.writeBatch(db);
+      bt.set(mref, { claimId: c.id, userId: u.id, name: u.name, text, at: now });
+      bt.update(F.doc(db, 'claims', c.id), { lastMsgAt: now, lastMsgBy: u.id });
+      await withTimeout(bt.commit());
+      upsert(live.messages, { id: mref.id, claimId: c.id, userId: u.id, name: u.name, text, at: now });
+      [live.claimsMine, live.claimsOwned].forEach((arr) => { const x = arr.find((y) => y.id === c.id); if (x) { x.lastMsgAt = now; x.lastMsgBy = u.id; } });
+      composeState();
+      return true;
+    } catch (e) { toast(fbMessage(e)); return false; }
+  },
+  /* listens to one chat while it is open; the returned function stops it */
+  watchMessages(claimId, onChange) {
+    let off = null, dead = false;
+    fbLoadDb().then(({ F, db }) => {
+      if (dead) return;
+      off = F.onSnapshot(F.query(F.collection(db, 'messages'), F.where('claimId', '==', claimId), F.limit(300)),
+        (snap) => { live.messages = snap.docs.map((d) => ({ id: d.id, ...d.data() })); composeState(); onChange(); },
+        (err) => listenError(err, 'the messages'));
+    }).catch(() => { /* offline: the chat shows what it has */ });
+    return () => { dead = true; if (off) off(); live.messages = []; composeState(); };
   },
   reset() { /* demo only */ }
 };
@@ -1205,10 +1332,18 @@ if (APP.demo) loadState(); else initFbState();
 const WARN_TAGS = ['Nuts', 'Dairy', 'Gluten', 'Egg'];
 const DIETS = [['Vegetarian', 'Vegetarian'], ['Vegan', 'Vegan'], ['Meat', 'Contains meat or fish']];
 const tagLabel = (t) => (t === 'Meat' ? 'Contains meat or fish' : t);
+/* typed-in allergies: lower case, one space between words, 2 to 30 characters, at most 5 */
+const normAlg = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 30);
+const catLabel = (p) => (p.category === 'Other' && p.categoryOther ? p.categoryOther : p.category);
+const postOthers = (p) => p.otherAllergens || [];
 const CATEGORIES = {
   'Meal':        { color: '#F0D49A', icon: '<path d="M3 11h18a9 9 0 0 1-18 0z"/><path d="M8 7c0-1.5 1-2 1-3.5M12 7c0-1.5 1-2 1-3.5M16 7c0-1.5 1-2 1-3.5"/>' },
   'Fruit & veg': { color: '#CFE1B9', icon: '<path d="M12 8c-4 0-7 3-7 7s3 6 7 6 7-2 7-6-3-7-7-7z"/><path d="M12 8c0-2 1-4 3-5M12 8c-1-2-3-3-5-3"/>' },
   'Baked':       { color: '#EBD3B8', icon: '<path d="M4 12c0-4 3.6-6 8-6s8 2 8 6v6H4z"/><path d="M9 9l-1 3M13 9l-1 3M17 9l-1 3"/>' },
+  'Drinks':      { color: '#CBE3EC', icon: '<path d="M6 4h12l-1.5 16h-9z"/><path d="M7 10h10M13 4l2-2"/>' },
+  'Snacks & sweets': { color: '#F1CDD6', icon: '<circle cx="12" cy="12" r="8"/><path d="M9 9h.01M14 8h.01M15 13h.01M9 14h.01M12 12h.01"/>' },
+  'Packaged':    { color: '#E3DAC4', icon: '<path d="M8 4h8v3H8z"/><path d="M7 7h10v13H7z"/><path d="M7 12h10"/>' },
+  'Raw ingredients': { color: '#D6E5BE', icon: '<path d="M14 6l4 4-10 10-4-4z"/><path d="M14 6l1-3M16 8l3-1"/>' },
   'Other':       { color: '#DCD7E8', icon: '<path d="M4 8l8-4 8 4v8l-8 4-8-4z"/><path d="M4 8l8 4 8-4M12 12v8"/>' }
 };
 const ICONS = {
@@ -1216,6 +1351,7 @@ const ICONS = {
   discover: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
   share: '<circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/>',
   claims: '<path d="M6 4h12v16l-6-4-6 4z"/>',
+  chat: '<path d="M4 5h16v11H9l-5 4z"/>',
   profile: '<circle cx="12" cy="8" r="4"/><path d="M4 21c1-4 4-6 8-6s7 2 8 6"/>',
   login: '<path d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4"/><path d="M14 8l4 4-4 4M18 12H9"/>',
   pin: '<path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/>',
@@ -1244,7 +1380,20 @@ const leftNow = (p) => (p.gone ? 0 : p.left);
 const isActive = (p) => !p.gone && p.left > 0 && p.until > Date.now();
 const initial = (name) => esc((name || '?').trim().charAt(0).toUpperCase() || '?');
 const giverName = (p) => (DB.user(p.ownerId)?.name || p.by || 'A neighbor');
-const allergyClash = (p) => { const u = Auth.current(); const mine = (u && u.allergies) || []; return p.tags.filter((t) => mine.includes(t)); };
+const allergyClash = (p) => {
+  const u = Auth.current(); if (!u) return [];
+  const hit = p.tags.filter((t) => (u.allergies || []).includes(t));
+  const text = (p.name + ' ' + (p.ingredients || '') + ' ' + (p.note || '')).toLowerCase();
+  (u.otherAllergies || []).forEach((a) => { if (postOthers(p).some((x) => x.includes(a) || a.includes(x)) || text.includes(a)) hit.push(a); });
+  return hit;
+};
+/* chat: "unread" means the other person wrote after the last time I opened the chat (remembered on this device) */
+const readKey = (uid, cid) => 'neighborly-read:' + uid + ':' + cid;
+function lastRead(uid, cid) { try { return Number(localStorage.getItem(readKey(uid, cid))) || 0; } catch (e) { return 0; } }
+function markRead(uid, cid, ts) { try { localStorage.setItem(readKey(uid, cid), String(ts)); } catch (e) { /* private mode */ } }
+const isUnread = (c, uid) => !!(c.lastMsgBy && c.lastMsgBy !== uid && c.lastMsgAt > lastRead(uid, c.id));
+const anyUnread = () => { const u = Auth.current(); return !!(u && state.claims.some((c) => (c.userId === u.id || c.ownerId === u.id) && isUnread(c, u.id))); };
+const unreadDot = (c, uid) => (isUnread(c, uid) ? '<span class="dot" role="img" aria-label="New message"></span>' : '');
 
 function timeLeft(until) {
   const d = until - Date.now();
@@ -1278,7 +1427,9 @@ function tile(p, size) {
   return `<div class="tile" style="${style}">${svg(p.category, size && size < 70 ? 26 : 36)}</div>`;
 }
 function tagBadges(p) {
-  return p.tags.map((t) => `<span class="badge ${WARN_TAGS.includes(t) ? 'warn' : ''}">${esc(tagLabel(t))}</span>`).join('');
+  return p.tags.map((t) => `<span class="badge ${WARN_TAGS.includes(t) ? 'warn' : ''}">${esc(tagLabel(t))}</span>`).join('')
+    + postOthers(p).map((a) => `<span class="badge warn">${esc(a)}</span>`).join('')
+    + (p.dietOther ? `<span class="badge">${esc(p.dietOther)}</span>` : '');
 }
 
 /* Shrinks a photo so it fits in browser storage. */
@@ -1331,7 +1482,7 @@ async function copyText(text, okMsg) {
 /* =====================================================================
    NAVIGATION
    ===================================================================== */
-let currentRoute = 'home', prevHash = '', returnTo = '', flash = '', homeRefresh = null;
+let currentRoute = 'home', prevHash = '', returnTo = '', flash = '', homeRefresh = null, chatStop = null;
 const go = (hash) => { if (location.hash === hash) render(); else location.hash = hash; };
 
 function renderNav(active) {
@@ -1340,7 +1491,7 @@ function renderNav(active) {
     ? [['home', 'Home', '#/home'], ['discover', 'Discover', '#/discover'], ['share', 'Share', '#/share'], ['claims', 'Claims', '#/claims'], ['profile', 'Profile', '#/profile']]
     : [['home', 'Home', '#/home'], ['discover', 'Discover', '#/discover'], ['share', 'Share', '#/share'],
        u ? ['profile', 'Finish setup', setupHref(u)] : ['login', 'Log in', '#/login']];
-  const link = (t, withIcon) => `<a href="${t[2]}" class="${t[0] === active ? 'on' : ''}" ${t[0] === active ? 'aria-current="page"' : ''}>${withIcon ? svg(t[0], 22) : ''}${t[1]}</a>`;
+  const link = (t, withIcon) => `<a href="${t[2]}" class="${t[0] === active ? 'on' : ''}" ${t[0] === active ? 'aria-current="page"' : ''}>${withIcon ? svg(t[0], 22) : ''}${t[1]}${t[0] === 'claims' && anyUnread() ? '<span class="dot" role="img" aria-label="New message"></span>' : ''}</a>`;
   const tb = $('#tabbar');
   tb.style.gridTemplateColumns = `repeat(${tabs.length},minmax(0,1fr))`;
   tb.innerHTML = tabs.map((t) => link(t, true)).join('');
@@ -1365,6 +1516,7 @@ const routes = {
   edit:          { tab: 'share',    view: (a, id) => viewShare(a, id), needs: 'member', flash: 'Log in to edit your post.' },
   claimed:       { tab: 'claims',   view: viewClaimed, needs: 'member', flash: 'Log in to see your claims.' },
   claims:        { tab: 'claims',   view: viewClaims,  needs: 'member', flash: 'Log in to see your claims.' },
+  chat:          { tab: 'claims',   view: viewChat,    needs: 'member', flash: 'Log in to open your chats.' },
   profile:       { tab: 'profile',  view: viewProfile, needs: 'member', flash: 'Log in to see your profile.' }
 };
 
@@ -1397,6 +1549,7 @@ function render(opts = {}) {
   unmountHero();
   renderNav(r.tab);
   const app = $('#app'), y = window.scrollY;
+  if (chatStop) { chatStop(); chatStop = null; }
   app.innerHTML = '';
   app.onclick = null;
   r.view(app, arg && decodeURIComponent(arg));
@@ -1547,7 +1700,7 @@ function viewDiscover(app) {
     <label class="search">${svg('discover', 18, 'style="color:var(--soft)"')}<span class="sr">Search food</span><input id="q" type="search" placeholder="Search food or ingredients..." autocomplete="off" value="${esc(S.q)}"></label>
     <div class="chips scroll" id="chips" style="margin-top:12px" role="group" aria-label="Filter by type"></div>
     <div class="list three" id="list" style="margin-top:12px"></div>`;
-  const chips = ['All', 'Meal', 'Fruit & veg', 'Baked', 'Other', 'Vegetarian', 'Vegan', 'No meat'];
+  const chips = ['All', ...Object.keys(CATEGORIES), 'Vegetarian', 'Vegan', 'No meat'];
   const drawChips = () => {
     $('#chips').innerHTML = (member ? `<button type="button" class="chip warn" data-safe aria-pressed="${S.safe}">Safe for me</button>` : '') +
       chips.map((c) => `<button type="button" class="chip" aria-pressed="${c === S.filter}" data-c="${esc(c)}">${esc(c)}</button>`).join('');
@@ -1558,7 +1711,7 @@ function viewDiscover(app) {
     else if (S.filter !== 'All' && p.category !== S.filter && !p.tags.includes(S.filter)) return false;
     if (S.safe && allergyClash(p).length) return false;
     const q = S.q.trim().toLowerCase();
-    return !q || (p.name + ' ' + p.spot + ' ' + p.note + ' ' + (p.ingredients || '')).toLowerCase().includes(q);
+    return !q || (p.name + ' ' + p.spot + ' ' + (p.note || '') + ' ' + (p.ingredients || '') + ' ' + (p.categoryOther || '') + ' ' + (p.dietOther || '') + ' ' + postOthers(p).join(' ')).toLowerCase().includes(q);
   };
   const drawList = () => {
     const shown = DB.posts(b.id).filter(isActive).filter(matches).sort(byEnding);
@@ -1567,7 +1720,7 @@ function viewDiscover(app) {
   };
   $('#chips').addEventListener('click', (e) => {
     if (e.target.closest('[data-safe]')) {
-      if (!S.safe && !((u.allergies || []).length)) { toast('Add your allergies in Profile first.'); return; }
+      if (!S.safe && !((u.allergies || []).length || (u.otherAllergies || []).length)) { toast('Add your allergies in Profile first.'); return; }
       S.safe = !S.safe; drawChips(); drawList(); return;
     }
     const c = e.target.closest('[data-c]'); if (!c) return;
@@ -1581,8 +1734,8 @@ function viewFood(app, id) {
   const p = DB.post(id), u = Auth.current(), member = isMember(u);
   if (!p || p.buildingId !== viewBuildingId()) { app.innerHTML = notFound('This food post no longer exists.'); return; }
   const c = CATEGORIES[p.category] || CATEGORIES.Other;
-  const warns = p.tags.filter((t) => WARN_TAGS.includes(t));
-  const diets = p.tags.filter((t) => !WARN_TAGS.includes(t));
+  const warns = [...p.tags.filter((t) => WARN_TAGS.includes(t)), ...postOthers(p)];
+  const diets = [...p.tags.filter((t) => !WARN_TAGS.includes(t)), ...(p.dietOther ? [p.dietOther] : [])];
   const clash = member ? allergyClash(p) : [];
   const active = isActive(p), mine = isMine(p);
   const myClaim = member ? DB.claimsFor(u.id).find((x) => x.postId === p.id && x.status === 'ready') : null;
@@ -1609,6 +1762,9 @@ function viewFood(app, id) {
         <b>This is your post</b>
         <div class="bar" aria-label="${got} of ${p.total} claimed"><span style="width:${got / p.total * 100}%"></span></div>
         <span class="muted" style="font-size:14px">${got} of ${p.total} ${esc(p.unit)} claimed</span>
+        ${(() => { const takers = DB.claimsOwnedBy(u.id).filter((c) => c.postId === p.id && c.status !== 'returned');
+          return takers.length ? `<div><div class="muted" style="font-size:13px;font-weight:700;margin-bottom:6px">Claimed by</div><div class="takers">${takers.map((c) =>
+            `<a class="chipbtn" href="#/chat/${c.id}">${svg('chat', 14)} ${esc(c.userName || 'Neighbor')} · ${c.portions}${unreadDot(c, u.id)}</a>`).join('')}</div></div>` : ''; })()}
         <div class="stack2" style="display:grid;gap:10px">
           <a class="btn ghost sm" href="#/edit/${p.id}">Edit post</a>
           ${active ? `<button class="btn dark sm" id="gone">Mark all gone</button>` : (p.gone ? `<button class="btn dark sm" id="undogone">Undo "all gone"</button>` : '')}
@@ -1630,6 +1786,7 @@ function viewFood(app, id) {
         <span class="muted" style="font-size:14px">Ready to pick up before ${fmtWhen(p.until)}.</span>
         <div class="stack2" style="display:grid;gap:10px">
           <a class="btn ghost sm" href="#/claimed/${myClaim.id}">View my claim</a>
+          <a class="btn ghost sm" href="#/chat/${myClaim.id}">${svg('chat', 16)} Message ${esc(giverName(p))}${unreadDot(myClaim, u.id)}</a>
           <button class="btn danger sm" id="giveback">Give it back</button>
         </div>
       </div>` : stepper());
@@ -1656,12 +1813,12 @@ function viewFood(app, id) {
           <div class="fact">${svg('clock')}<span>Pick up before ${fmtWhen(p.until)}</span></div>
           <div class="fact">${svg('cal')}<span>${p.category === 'Fruit & veg' ? 'Picked' : 'Made'} ${fmtWhen(p.cookedAt)}</span></div>
         </div>
-        ${diets.length ? `<div class="tags">${diets.map((t) => `<span class="badge">${esc(tagLabel(t))}</span>`).join('')}</div>` : ''}
+        <div class="tags"><span class="badge">${esc(catLabel(p))}</span>${diets.map((t) => `<span class="badge">${esc(tagLabel(t))}</span>`).join('')}</div>
         <div><h2 style="font-size:16px;margin-bottom:6px">Ingredients</h2>
           <p style="margin:0;color:#3F4D3B">${p.ingredients ? esc(p.ingredients) : 'Not listed. Ask the giver before you eat it.'}</p></div>
         ${warns.length ? `<div class="warnbox">${svg('warn', 20)}<div><b>Contains ${esc(warns.join(', '))}.</b> Home food, so check the ingredients if you have allergies.</div></div>`
           : noAllergens ? `<div class="warnbox" style="background:var(--green-lt);color:var(--green-dk)">${svg('check', 20)}<div>The giver says it has <b>none of the main allergens</b> (nuts, dairy, gluten, egg). Still check the ingredients.</div></div>` : ''}
-        ${p.note ? `<div><h2 style="font-size:16px;margin-bottom:6px">About this food</h2><p style="margin:0;color:#3F4D3B">${esc(p.note)}</p></div>` : ''}
+        ${p.note ? `<div><h2 style="font-size:16px;margin-bottom:6px">Description</h2><p style="margin:0;color:#3F4D3B">${esc(p.note)}</p></div>` : ''}
         <div><h2 style="font-size:16px;margin-bottom:8px">Shared by</h2>
           <div class="person"><span class="av">${member ? initial(giverName(p)) : '?'}</span><div><b>${member ? esc(giverName(p)) : 'A neighbor'}</b><div class="muted" style="font-size:13px">${member ? `Shared ${fmtWhen(p.createdAt)}` : 'Log in to see who shared it'}</div></div></div>
         </div>
@@ -1686,7 +1843,7 @@ function viewFood(app, id) {
     $('#gone')?.addEventListener('click', () => markGone(p.id, () => render({ keepScroll: true })));
     $('#undogone')?.addEventListener('click', async () => { if (await DB.updatePost(p.id, { gone: false })) { toast('Post is back online.'); render({ keepScroll: true }); } });
     $('#del').addEventListener('click', async () => {
-      if (confirm('Delete this post?') && await DB.deletePost(p.id)) { toast('Post deleted'); location.hash = '#/claims'; }
+      if (confirm('Delete this post? Neighbors who already claimed it keep their record.') && await DB.deletePost(p.id)) { toast('Post deleted'); location.hash = '#/claims'; }
     });
   }
   if (member && !mine && active) {
@@ -1740,6 +1897,7 @@ function viewClaimed(app, id) {
       </div>
       <div style="display:grid;gap:10px;margin-top:20px">
         <a class="btn" href="#/claims">View my claims</a>
+        <a class="btn ghost" href="#/chat/${c.id}">${svg('chat', 16)} Message ${esc(giverName(p))}</a>
         <a class="btn ghost" href="#/home">Back to home</a>
         <button class="linkbtn" id="giveback">Can't make it? Give it back</button>
       </div>
@@ -1755,12 +1913,13 @@ function viewShare(app, editId) {
   if (editId && (!editing || editing.ownerId !== user.id)) { app.innerHTML = notFound('This post could not be found.', '#/claims', 'Back to my claims'); return; }
   const got = editing ? DB.claimedPortions(editing.id) : 0;
   const chosen = new Set(editing ? editing.tags.filter((t) => WARN_TAGS.includes(t)) : []);
-  let none = !!(editing && editing.ingredients && !chosen.size);     // an earlier post with no allergens counts as answered
+  const others = new Set(editing ? postOthers(editing) : []);            // allergens typed in by the giver
+  let none = !!(editing && editing.ingredients && !chosen.size && !others.size);     // an earlier post with no allergens counts as answered
   let warnedKey = null;
   let diet = editing ? (['Vegetarian', 'Vegan', 'Meat'].find((d) => editing.tags.includes(d)) || '') : '';
   let spicy = !!(editing && editing.tags.includes('Spicy'));
   let photo = editing ? editing.photo : null;
-  let hours = editing ? null : 3;                                    // null = keep the current end time
+  let hours = editing ? null : 3;                                    // null = keep the current end time, 'custom' = pick a time
   const untilOpts = [[1, '1 hour'], [3, '3 hours'], [6, '6 hours'], [24, 'Until tomorrow 12:00']];
   const spotKnown = editing ? b.spots.includes(editing.spot) : true;
 
@@ -1772,31 +1931,35 @@ function viewShare(app, editId) {
           <input type="file" accept="image/*" id="photo" aria-label="Add photo">
         </label>
         <div class="field" id="f-name"><label for="name">Food name</label><input id="name" maxlength="60" placeholder="e.g. Vegetable biryani" value="${esc(editing?.name)}"></div>
-        <div class="two">
-          <div class="field"><label for="cat">Category</label>
-            <select id="cat">${Object.keys(CATEGORIES).map((c) => `<option ${editing?.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select></div>
-          <div class="field" id="f-qty"><label for="qty">How much?</label>
-            <div class="qty"><input id="qty" type="number" min="1" max="99" value="${editing ? editing.total : 4}" inputmode="numeric">
-              <select id="unit" aria-label="Unit">${['portions', 'pieces', 'slices', 'bags', 'boxes', 'heads'].map((x) => `<option ${editing?.unit === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div></div>
-        </div>
+        <div class="field" id="f-cat"><label for="cat">Type of food</label>
+          <select id="cat">${Object.keys(CATEGORIES).map((c) => `<option ${editing?.category === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}</select>
+          <input id="cat2" maxlength="30" placeholder="Write the type, e.g. Pickles" value="${esc(editing?.categoryOther)}" ${editing?.category === 'Other' ? '' : 'hidden'} aria-label="Other type of food"></div>
+        <div class="field" id="f-qty"><label for="qty">How much?</label>
+          <div class="qty"><input id="qty" type="number" min="1" max="99" value="${editing ? editing.total : 4}" inputmode="numeric">
+            <select id="unit" aria-label="Unit">${['portions', 'pieces', 'slices', 'bags', 'boxes', 'heads', 'bottles', 'jars'].map((x) => `<option ${editing?.unit === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div></div>
         <div class="field" id="f-ing"><label for="ing">Ingredients</label>
           <textarea id="ing" maxlength="200" placeholder="e.g. Rice, carrots, peas, cashews, spices">${esc(editing?.ingredients)}</textarea>
           <small>Neighbors want to know exactly what is in it.</small></div>
         <div class="field" id="f-made"><label for="made">Made / picked at</label><input id="made" type="datetime-local" max="${toLocalInput(Date.now())}" value="${toLocalInput(editing ? editing.cookedAt : Date.now())}"></div>
-        <fieldset class="field"><legend>${editing ? 'Available until' : 'Available for'}</legend>
-          <div class="chips" id="until">${editing ? `<button type="button" class="chip" data-h="keep" aria-pressed="true">Keep (${esc(fmtWhen(editing.until))})</button>` : ''}${untilOpts.map(([h, l]) => `<button type="button" class="chip" data-h="${h}" aria-pressed="${h === hours}">${l}${editing ? ' from now' : ''}</button>`).join('')}</div></fieldset>
+        <fieldset class="field" id="f-until"><legend>${editing ? 'Available until' : 'Available for'}</legend>
+          <div class="chips" id="until">${editing ? `<button type="button" class="chip" data-h="keep" aria-pressed="true">Keep (${esc(fmtWhen(editing.until))})</button>` : ''}${untilOpts.map(([h, l]) => `<button type="button" class="chip" data-h="${h}" aria-pressed="${h === hours}">${l}${editing ? ' from now' : ''}</button>`).join('')}<button type="button" class="chip" data-h="custom" aria-pressed="false">Custom time</button></div>
+          <input id="until2" type="datetime-local" hidden aria-label="End time" min="${toLocalInput(Date.now() + 10 * MIN)}" max="${toLocalInput(Date.now() + 72 * HOUR)}" value="${toLocalInput(Date.now() + 4 * HOUR)}">
+          <small id="until2note" hidden>Pick when it should disappear (up to 3 days from now).</small></fieldset>
         <div class="field" id="f-spot"><label for="spot">Pickup spot</label>
           <select id="spot">${b.spots.map((s) => `<option ${editing?.spot === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}<option value="__other" ${spotKnown ? '' : 'selected'}>Other place…</option></select>
           <input id="spot2" maxlength="60" placeholder="e.g. Bench by the bike shed" value="${spotKnown ? '' : esc(editing.spot)}" ${spotKnown ? 'hidden' : ''} aria-label="Other pickup place">
           <small>Use a shared spot like a lobby or bench, not your flat number.</small></div>
         <fieldset class="field" id="f-diet"><legend>What kind of food is it?</legend>
           <div class="chips" id="diet">${DIETS.map(([k, l]) => `<button type="button" class="chip diet" data-d="${k}" aria-pressed="${diet === k}">${l}</button>`).join('')}
-            <button type="button" class="chip diet" id="spicy" aria-pressed="${spicy}">Spicy</button></div></fieldset>
+            <button type="button" class="chip diet" id="spicy" aria-pressed="${spicy}">Spicy</button></div>
+          <input id="diet2" maxlength="30" placeholder="Other, e.g. halal, kosher, sugar-free (optional)" value="${esc(editing?.dietOther)}" aria-label="Other diet note" style="margin-top:8px"></fieldset>
         <fieldset class="field" id="f-allergen"><legend>Does it contain any of these?</legend>
           <div class="chips" id="alg">${WARN_TAGS.map((t) => `<button type="button" class="chip warn" data-t="${t}" aria-pressed="${chosen.has(t)}">Contains ${t.toLowerCase()}</button>`).join('')}
             <button type="button" class="chip diet" id="none" aria-pressed="${none}">None of these</button></div>
+          <div class="addrow"><input id="alg2" maxlength="30" placeholder="Other allergen, e.g. sesame" aria-label="Other allergen"><button type="button" class="btn ghost sm" id="alg2add">Add</button></div>
+          <div class="chips" id="alg2list" aria-live="polite"></div>
           <small>Please answer, so nobody gets a surprise.</small></fieldset>
-        <div class="field"><label for="note">Note for neighbors (optional)</label><textarea id="note" maxlength="200" placeholder="e.g. Bring your own box. It's in the blue bag.">${esc(editing?.note)}</textarea></div>
+        <div class="field"><label for="note">Description (optional)</label><textarea id="note" maxlength="300" placeholder="Tell neighbors about it: how it was made, how spicy, how to store it, where exactly to find it.">${esc(editing?.note)}</textarea></div>
         <p class="err" id="err" role="alert" hidden></p>
         <button class="btn" type="submit">${editing ? 'Save changes' : 'Share food'}</button>
       </form>
@@ -1804,9 +1967,26 @@ function viewShare(app, editId) {
 
   $('#until').addEventListener('click', (e) => {
     const bt = e.target.closest('[data-h]'); if (!bt) return;
-    hours = bt.dataset.h === 'keep' ? null : Number(bt.dataset.h);
+    hours = bt.dataset.h === 'keep' ? null : bt.dataset.h === 'custom' ? 'custom' : Number(bt.dataset.h);
     $$('#until .chip').forEach((x) => x.setAttribute('aria-pressed', x === bt));
+    $('#until2').hidden = $('#until2note').hidden = hours !== 'custom';
+    if (hours === 'custom') $('#until2').focus();
   });
+  $('#cat').addEventListener('change', (e) => { const o = e.target.value === 'Other'; $('#cat2').hidden = !o; if (o) $('#cat2').focus(); });
+  const drawOthers = () => {
+    $('#alg2list').innerHTML = [...others].map((a) => `<button type="button" class="chip warn" data-x="${esc(a)}" aria-pressed="true" aria-label="Remove ${esc(a)}">${esc(a)} ×</button>`).join('');
+  };
+  const addOther = () => {
+    const v = normAlg($('#alg2').value);
+    if (!v) return true;
+    if (v.length < 2) { toast('Write at least 2 letters.'); return false; }
+    if (others.size >= 5 && !others.has(v)) { toast('You can add up to 5 other allergens.'); return false; }
+    others.add(v); $('#alg2').value = ''; none = false; $('#none').setAttribute('aria-pressed', false); drawOthers(); return true;
+  };
+  $('#alg2add').addEventListener('click', addOther);
+  $('#alg2').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addOther(); } });
+  $('#alg2list').addEventListener('click', (e) => { const x = e.target.closest('[data-x]'); if (x) { others.delete(x.dataset.x); drawOthers(); } });
+  drawOthers();
   $('#spot').addEventListener('change', (e) => { const o = e.target.value === '__other'; $('#spot2').hidden = !o; if (o) $('#spot2').focus(); });
   $('#diet').addEventListener('click', (e) => {
     const bt = e.target.closest('[data-d]');
@@ -1824,7 +2004,7 @@ function viewShare(app, editId) {
     }
     if (e.target.closest('#none')) {
       none = !none; $('#none').setAttribute('aria-pressed', none);
-      if (none) { chosen.clear(); $$('#alg [data-t]').forEach((x) => x.setAttribute('aria-pressed', false)); }
+      if (none) { chosen.clear(); others.clear(); drawOthers(); $$('#alg [data-t]').forEach((x) => x.setAttribute('aria-pressed', false)); }
     }
   });
   $('#photo').addEventListener('change', async (e) => {
@@ -1840,7 +2020,10 @@ function viewShare(app, editId) {
     e.preventDefault();
     if (sending) return;
     $$('.field.bad').forEach((x) => x.classList.remove('bad'));
+    if (!addOther()) return;                                        // a half-typed allergen is added first
     const name = $('#name').value.trim(), ing = $('#ing').value.trim();
+    const cat = $('#cat').value, cat2 = $('#cat2').value.trim();
+    const customAt = hours === 'custom' ? new Date($('#until2').value).getTime() : null;
     const spot = ($('#spot').value === '__other' ? $('#spot2').value : $('#spot').value).trim();
     const total = parseInt($('#qty').value, 10), made = new Date($('#made').value).getTime();
     const problems = [], bad = [];
@@ -1850,8 +2033,10 @@ function viewShare(app, editId) {
     need(ing.length >= 3, 'the ingredients', 'f-ing');
     need(!isNaN(made) && made <= Date.now() + 2 * MIN, 'a made time that is not in the future', 'f-made');
     need(spot, 'a pickup spot', 'f-spot');
+    need(cat !== 'Other' || cat2, 'the type of food', 'f-cat');
+    need(hours !== 'custom' || (customAt > Date.now() + 5 * MIN && customAt <= Date.now() + 73 * HOUR), 'an end time between 5 minutes and 3 days from now', 'f-until');
     need(diet, 'what kind of food it is', 'f-diet');
-    need(chosen.size || none, 'an answer about allergens', 'f-allergen');
+    need(chosen.size || others.size || none, 'an answer about allergens', 'f-allergen');
     if (editing && total >= 1 && total < got) { problems.push(`an amount of at least ${got} (already claimed)`); bad.push('f-qty'); }
     /* ingredient list vs. what was ticked: block clear contradictions, warn once about likely misses */
     const low = ing.toLowerCase();
@@ -1875,11 +2060,13 @@ function viewShare(app, editId) {
       return;
     }
     const until = hours === null ? editing.until
+      : hours === 'custom' ? customAt
       : hours === 24 ? (() => { const d = new Date(); d.setDate(d.getDate() + 1); d.setHours(12, 0, 0, 0); return d.getTime(); })()
       : Date.now() + hours * HOUR;
     const data = {
-      name, category: $('#cat').value, total, unit: $('#unit').value, ingredients: ing,
+      name, category: cat, categoryOther: cat === 'Other' ? cat2 : '', total, unit: $('#unit').value, ingredients: ing,
       cookedAt: made, until, spot, note: $('#note').value.trim(), photo,
+      otherAllergens: [...others], dietOther: $('#diet2').value.trim(),
       tags: [diet, ...(spicy ? ['Spicy'] : []), ...WARN_TAGS.filter((t) => chosen.has(t))]
     };
     sending = true; const sbtn = $('button[type="submit"]', $('#f')); sbtn.disabled = true;
@@ -1901,7 +2088,7 @@ function viewClaims(app) {
   const user = Auth.current();
   let tab = sessionStorageGet('claimsTab') || 'current';
   app.innerHTML = `
-    <div class="pagehead"><h1>My claims</h1><p>Food you've reserved and food you've shared.</p></div>
+    <div class="pagehead"><h1>My claims</h1><p>Food you've reserved and food you've shared. Your history stays here.</p></div>
     <div class="seg" role="tablist">
       <button role="tab" data-tab="current">Current</button>
       <button role="tab" data-tab="shares">My shares</button>
@@ -1909,35 +2096,54 @@ function viewClaims(app) {
     </div>
     <div class="list" id="items" style="margin-top:14px"></div>`;
 
+  const nameOf = (c) => c.postName || (DB.post(c.postId) || {}).name || 'Food';
+  const isLive = (c) => { const p = DB.post(c.postId); return c.status === 'ready' && !!p && !p.gone && p.until > Date.now(); };
   const claimItem = (c) => {
-    const p = DB.post(c.postId); if (!p) return '';
-    const label = { ready: ['Ready to pick up', ''], picked: ['Picked up', 'grey'], returned: ['Given back', 'grey'] }[c.status];
-    const live = c.status === 'ready' && p.until > Date.now();
+    const p = DB.post(c.postId);
+    const label = { ready: ['Ready to pick up', ''], picked: ['Picked up', 'grey'], returned: ['Given back', 'grey'] }[c.status] || ['', 'grey'];
+    const live = isLive(c);
+    const status = c.status === 'ready' && !live ? (p && !p.gone ? 'Pickup time passed' : 'Food no longer available') : label[0];
+    const inner = `${tile(p || { category: c.category || 'Other', photo: null }, 64)}<div style="flex:1;min-width:0"><b>${esc(nameOf(c))} · ${c.portions}</b>
+        <div class="muted" style="font-size:13px">${esc(c.spot || (p && p.spot) || '')}${c.buildingName ? ' · ' + esc(c.buildingName) : ''}</div>
+        <span class="badge ${live ? '' : 'grey'}" style="margin-top:6px">${esc(status)}</span></div>`;
     return `<div class="item">
-      <a class="top" href="#/food/${p.id}">${tile(p, 64)}<div style="flex:1;min-width:0"><b>${esc(p.name)} · ${c.portions}</b>
-        <div class="muted" style="font-size:13px">${esc(p.spot)}</div>
-        <span class="badge ${label[1]}" style="margin-top:6px">${c.status === 'ready' && !live ? 'Pickup time passed' : label[0]}</span></div></a>
-      ${c.status === 'ready' ? `<div class="acts"><button class="btn dark sm" data-picked="${c.id}">Picked up</button><button class="btn danger sm" data-return="${c.id}">Give back</button></div>` : ''}
+      ${p ? `<a class="top" href="#/food/${p.id}">${inner}</a>` : `<div class="top">${inner}</div>`}
+      <div class="acts">${live ? `<button class="btn dark sm" data-picked="${c.id}">Picked up</button><button class="btn danger sm" data-return="${c.id}">Give back</button>` : ''}
+        <a class="btn ghost sm" href="#/chat/${c.id}">${svg('chat', 16)} Chat with ${esc(c.ownerName || 'giver')}${unreadDot(c, user.id)}</a></div>
     </div>`;
   };
+  const takersOf = (postId) => DB.claimsOwnedBy(user.id).filter((c) => c.postId === postId && c.status !== 'returned');
+  const takerLinks = (postId) => { const t = takersOf(postId); return t.length ? `<div class="takers">${t.map((c) =>
+    `<a class="chipbtn" href="#/chat/${c.id}">${svg('chat', 14)} ${esc(c.userName || 'Neighbor')} · ${c.portions}${unreadDot(c, user.id)}</a>`).join('')}</div>` : ''; };
   const shareItem = (p) => { const got = DB.claimedPortions(p.id); return `<div class="item">
       <a class="top" href="#/food/${p.id}">${tile(p, 64)}<div style="flex:1;min-width:0"><b>${esc(p.name)}</b>
         <div class="muted" style="font-size:13px">${got} of ${p.total} ${esc(p.unit)} claimed</div>
         <div style="margin-top:6px">${timeBadge(p)}</div></div></a>
       ${isActive(p) ? `<div class="bar"><span style="width:${got / p.total * 100}%"></span></div>
       <div class="acts"><button class="btn dark sm" data-gone="${p.id}">Mark all gone</button><a class="btn ghost sm" href="#/edit/${p.id}">Edit</a></div>` : ''}
+      ${takerLinks(p.id)}
     </div>`; };
+  const historyItem = (h) => { const got = takersOf(h.id).reduce((sum, c) => sum + c.portions, 0), p = DB.post(h.id), tag = p ? 'a' : 'div';
+    return `<div class="item"><${tag} class="top" ${p ? `href="#/food/${p.id}"` : ''}>${tile({ category: h.category, photo: null }, 64)}<div style="flex:1;min-width:0"><b>${esc(h.name)}</b>
+      <div class="muted" style="font-size:13px">${got} of ${h.total} ${esc(h.unit)} claimed · shared ${esc(fmtWhen(h.createdAt))}</div>
+      <div class="muted" style="font-size:13px">${esc(h.buildingName || '')}</div></div></${tag}>${takerLinks(h.id)}</div>`; };
 
   const draw = () => {
     $$('.seg button').forEach((b) => b.setAttribute('aria-selected', b.dataset.tab === tab));
-    const claims = DB.claimsFor(user.id), mine = DB.posts(user.buildingId).filter((p) => p.ownerId === user.id);
+    const claims = DB.claimsFor(user.id), mine = DB.posts(user.buildingId).filter((p) => p.ownerId === user.id), hist = DB.history(user.id);
     let html = '';
-    if (tab === 'current') html = claims.filter((c) => c.status === 'ready').map(claimItem).join('') ||
+    if (tab === 'current') html = claims.filter(isLive).map(claimItem).join('') ||
       `<div class="empty">No claims yet.<br><a href="#/discover" style="font-weight:700">Find food nearby</a></div>`;
     if (tab === 'shares') html = mine.filter(isActive).map(shareItem).join('') ||
       `<div class="empty">You're not sharing anything right now.<br><a href="#/share" style="font-weight:700">Share extra food</a></div>`;
-    if (tab === 'past') html = [...claims.filter((c) => c.status !== 'ready').map(claimItem), ...mine.filter((p) => !isActive(p)).map(shareItem)].join('') ||
-      `<div class="empty">Nothing here yet.</div>`;
+    if (tab === 'past') {
+      const rows = [
+        ...claims.filter((c) => !isLive(c)).map((c) => [c.at || 0, claimItem(c)]),
+        ...hist.filter((h) => { const p = DB.post(h.id); return !p || !isActive(p); }).map((h) => [h.createdAt || 0, historyItem(h)]),
+        ...mine.filter((p) => !isActive(p) && !hist.some((h) => h.id === p.id)).map((p) => [p.createdAt || 0, shareItem(p)])
+      ].sort((x, y) => y[0] - x[0]);
+      html = rows.map((r) => r[1]).join('') || `<div class="empty">Nothing here yet. Everything you share or claim stays here.</div>`;
+    }
     $('#items').innerHTML = html;
   };
   app.onclick = async (e) => {
@@ -1948,6 +2154,56 @@ function viewClaims(app) {
     const gn = e.target.closest('[data-gone]'); if (gn) markGone(gn.dataset.gone, draw);
   };
   draw();
+}
+function viewChat(app, id) {
+  const u = Auth.current(), c0 = DB.claim(id);
+  if (!c0 || (c0.userId !== u.id && c0.ownerId !== u.id)) { app.innerHTML = notFound('This chat could not be found.', '#/claims', 'Back to my claims'); return; }
+  const other = c0.userId === u.id ? (c0.ownerName || 'Giver') : (c0.userName || 'Neighbor');
+  const gone = other === GONE_USER;
+  const food = c0.postName || (DB.post(c0.postId) || {}).name || 'this food';
+  app.innerHTML = `
+    <div class="narrow chat">
+      <div class="chathead"><a class="back2" href="#/claims" aria-label="Back to my claims">${svg('back', 20)}</a>
+        <div style="min-width:0"><h1>${esc(other)}</h1><div class="muted" style="font-size:14px">About ${esc(food)} · ${c0.portions} ${esc(c0.portions === 1 ? String(c0.unit || '').replace(/(x)es$/, '$1').replace(/s$/, '') : (c0.unit || ''))}</div></div></div>
+      <div class="msgs" id="msgs" role="log" aria-live="polite" aria-label="Messages"></div>
+      ${gone ? `<p class="note">${esc(other)} deleted their account, so you can't write here any more.</p>` : `
+      <form class="composer" id="cf"><label class="sr" for="cm">Your message</label>
+        <textarea id="cm" rows="1" maxlength="500" placeholder="Write a message…" autocomplete="off"></textarea>
+        <button class="btn sm" type="submit">Send</button></form>`}
+      <p class="muted" style="font-size:13px;margin:6px 4px">Please don't share phone numbers or flat numbers here. <button class="linkbtn" id="crep" type="button">Report this chat</button></p>
+    </div>`;
+  let lastSend = 0;
+  const draw = () => {
+    const c = DB.claim(id) || c0, ms = DB.messages(id), box = $('#msgs');
+    if (!box) return;
+    const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 80 || !box.dataset.ready;
+    box.innerHTML = ms.length ? ms.map((m) => `<div class="msg ${m.userId === u.id ? 'me' : ''}"><div class="bub">${esc(m.text)}</div><small>${m.userId === u.id ? 'You' : esc(m.name || other)} · ${esc(fmtWhen(m.at))}</small></div>`).join('')
+      : `<div class="empty" style="margin:auto">No messages yet.<br>Say hello and agree a pickup time.</div>`;
+    box.dataset.ready = '1';
+    if (stick) box.scrollTop = box.scrollHeight;
+    const last = ms.length ? ms[ms.length - 1].at : 0;
+    markRead(u.id, id, Math.max(Date.now(), last, c.lastMsgAt || 0));
+    renderNav('claims');
+  };
+  chatStop = DB.watchMessages(id, draw);
+  draw();
+  $('#cf')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const ta = $('#cm'), text = ta.value.trim();
+    if (!text) return;
+    if (Date.now() - lastSend < 800) { toast('One moment…'); return; }
+    lastSend = Date.now();
+    const btn = $('button', $('#cf')); btn.disabled = true;
+    const ok = await DB.sendMessage(c0, text);
+    btn.disabled = false;
+    if (ok) { ta.value = ''; draw(); }
+    ta.focus();
+  });
+  $('#cm')?.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#cf').requestSubmit(); } });
+  $('#crep').addEventListener('click', async () => {
+    if (!confirm('Report this chat? We will look at the conversation.')) return;
+    if (await DB.addReport(c0.postId, u.id, 'Chat', 'claim ' + id)) toast('Thanks. We will take a look.');
+  });
 }
 function sessionStorageGet(k) { try { return sessionStorage.getItem(k); } catch (e) { return null; } }
 function sessionStorageSet(k, v) { try { sessionStorage.setItem(k, v); } catch (e) {} }
@@ -2278,7 +2534,7 @@ function viewProfile(app) {
   const user = Auth.current(), b = DB.building(user.buildingId), admin = b.adminId === user.id;
   const mine = DB.posts(b.id).filter((p) => p.ownerId === user.id);
   const claims = DB.claimsFor(user.id).filter((c) => c.status !== 'returned');
-  const sharedPortions = mine.reduce((s, p) => s + DB.claimedPortions(p.id), 0);
+  const sharedPortions = DB.claimsOwnedBy(user.id).filter((c) => c.status !== 'returned').reduce((sum, c) => sum + c.portions, 0);
   const claimedP = claims.reduce((s, c) => s + c.portions, 0);
   const members = DB.members(b.id);
   const link = location.origin + location.pathname;
@@ -2293,9 +2549,9 @@ function viewProfile(app) {
         </div>
       </div>
       <section class="impact">
-        <h2 style="font-size:16px;color:var(--green-dk)">Your impact</h2>
+        <h2 style="font-size:16px;color:var(--green-dk)">Your impact <span class="muted" style="font-weight:500;font-size:13px">(all time)</span></h2>
         <div class="stats">
-          <div><b>${mine.length}</b><span>foods shared</span></div>
+          <div><b>${Math.max(DB.history(user.id).length, mine.length)}</b><span>foods shared</span></div>
           <div><b>${claims.length}</b><span>foods claimed</span></div>
           <div><b>${sharedPortions + claimedP}</b><span>portions saved from the bin</span></div>
         </div>
@@ -2305,6 +2561,8 @@ function viewProfile(app) {
         <fieldset class="field"><legend>My allergies</legend>
           <small style="margin-bottom:8px">We'll warn you on food that contains these, and "Safe for me" in Discover hides them.</small>
           <div class="chips" id="alg">${WARN_TAGS.map((t) => `<button type="button" class="chip warn" data-t="${t}" aria-pressed="${(user.allergies || []).includes(t)}">${t}</button>`).join('')}</div>
+          <div class="addrow" style="margin-top:10px"><input id="alg2" maxlength="30" placeholder="Other allergy, e.g. sesame" aria-label="Other allergy"><button type="button" class="btn ghost sm" id="alg2add">Add</button></div>
+          <div class="chips" id="alg2list" style="margin-top:8px" aria-live="polite"></div>
         </fieldset>
         <button class="btn" type="submit">Save profile</button>
       </form>
@@ -2344,16 +2602,30 @@ function viewProfile(app) {
       </div>` : ''}
     </div>`;
   const allergies = new Set(user.allergies || []);
+  const others = new Set(user.otherAllergies || []);
   $('#alg').addEventListener('click', (e) => {
     const bt = e.target.closest('[data-t]'); if (!bt) return;
     const t = bt.dataset.t; allergies.has(t) ? allergies.delete(t) : allergies.add(t);
     bt.setAttribute('aria-pressed', allergies.has(t));
   });
+  const drawOthers = () => { $('#alg2list').innerHTML = [...others].map((a) => `<button type="button" class="chip warn" data-x="${esc(a)}" aria-pressed="true" aria-label="Remove ${esc(a)}">${esc(a)} ×</button>`).join(''); };
+  const addOther = () => {
+    const v = normAlg($('#alg2').value);
+    if (!v) return true;
+    if (v.length < 2) { toast('Write at least 2 letters.'); return false; }
+    if (others.size >= 5 && !others.has(v)) { toast('You can add up to 5 other allergies.'); return false; }
+    others.add(v); $('#alg2').value = ''; drawOthers(); return true;
+  };
+  $('#alg2add').addEventListener('click', addOther);
+  $('#alg2').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addOther(); } });
+  $('#alg2list').addEventListener('click', (e) => { const x = e.target.closest('[data-x]'); if (x) { others.delete(x.dataset.x); drawOthers(); } });
+  drawOthers();
   $('#pf').addEventListener('submit', async (e) => {
     e.preventDefault();
     const name = $('#pname').value.trim();
     if (!name) { toast('Please add your first name.'); return; }
-    if (!(await Auth.setProfile({ name, allergies: [...allergies] }))) return;
+    if (!addOther()) return;
+    if (!(await Auth.setProfile({ name, allergies: [...allergies], otherAllergies: [...others] }))) return;
     toast('Profile saved'); render({ keepScroll: true });
   });
   $('#copycode').addEventListener('click', () => copyText(b.code, 'Code copied.'));
@@ -2372,11 +2644,11 @@ function viewProfile(app) {
     toast('Pickup spots saved.'); render({ keepScroll: true });
   });
   $('#leave').addEventListener('click', async () => {
-    if (confirm('Leave this building? Your posts and claims here are removed.') && await Auth.leaveBuilding()) { toast('You left the building.'); go('#/join'); }
+    if (confirm('Leave this building? Your food here is taken down. Your history and chats stay in your account.') && await Auth.leaveBuilding()) { toast('You left the building.'); go('#/join'); }
   });
   $('#logout').addEventListener('click', logOut);
   $('#delacc').addEventListener('click', async () => {
-    if (!confirm('Delete your account for good? Your posts and claims are removed.')) return;
+    if (!confirm('Delete your account for good? Your posts, history and messages are deleted. People you chatted with keep their side, and see you as "Deleted user".')) return;
     if (await deleteMyAccount()) { toast('Account deleted.'); go('#/home'); }
   });
   $('#reset')?.addEventListener('click', () => {
